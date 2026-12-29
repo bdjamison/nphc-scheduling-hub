@@ -2,6 +2,7 @@ import { app } from '@azure/functions';
 import { TableClient } from '@azure/data-tables';
 import { EmailClient } from '@azure/communication-email';
 import { DateTime } from 'luxon';
+import { capacityFor, officialName, isUnavailable, isLegacy, isPriorityExcluded, hoursIssue, orgKey, legacyInput, legacyConflicts, policyWarnings } from './resource-policy.js';
 import { randomUUID,randomInt,createHmac,createHash,timingSafeEqual } from 'node:crypto';
 // Public-request security. Configure all three secrets before deployment.
 const securityTable=()=>TableClient.fromConnectionString(process.env.STORAGE_CONNECTION_STRING,'NphcSecurity');
@@ -24,7 +25,6 @@ app.http('confirmVerification',{methods:['POST'],authLevel:'anonymous',route:'se
 const TZ='America/New_York';
 const resources=["201 - Howard County Executive, Vanessa Atterbeary, Esq. - Main Meeting Space","202 - James . Martin Hospitality Lounge (Kitchen Area)","202 A - Klohverleaf Dance Academy and Multipurpose Room","250 - Dr. Calvin Ball Legacy Lounge","255 - Delegate Frank Turner Computer Lab","256 - NPHC HC STEM GYM","257 - Roger L. Barnes - Meeting Room","258 - Lt. Col Rufus F. Clancy (O'HanaHC) - Meeting Room","259 - Alice Clark - Meeting Room","260 - Dr. Vernon C. Gray - Meeting Room","261 - Ruth Conway - Meeting Room","The Melissa Jones Holley - Grand Courtyard"];
 const table=()=>TableClient.fromConnectionString(process.env.STORAGE_CONNECTION_STRING,'NphcReservations');
-const capacityFor=r=>[200,15,31,75,30,30,30,30,30,30,30,200][resources.indexOf(r)];
 const participantCount=v=>{if(!['string','number'].includes(typeof v)||!/^\d+$/.test(String(v))||!Number.isSafeInteger(Number(v))||Number(v)<1)throw Error('Enter a positive whole participant count.');return Number(v)};
 const validateParticipants=(r,v,admin=false)=>{const n=participantCount(v);requireBookable(r);if(r===resources[0]&&!admin&&n<=30)throw Error('Room 201 requires at least 31 participants.');if(n>capacityFor(r))throw Error('Participant count exceeds room capacity ('+capacityFor(r)+').');return n};
 const priorityCounts=(b,rooms)=>{const total=participantCount(b.participants),counts={};for(const r of rooms){counts[r]=validateParticipants(r,b.roomCounts?.[r],true);if(counts[r]>total)throw Error('Room participant count exceeds total event attendance.');}return {total,counts}};
@@ -54,14 +54,61 @@ const resourcePartitionIds=new Map([
   [resources[8],13], [resources[9],14], [resources[10],15]
 ]);
 const partition=(resource,date)=>`${resourcePartitionIds.get(resource)}_${date}`;
-const unavailableResource=resource=>resource===resources[7];
-const requireBookable=resource=>{if(!resources.includes(resource))throw Error('Invalid resource');if(unavailableResource(resource))throw Error('Room 258 is reserved indefinitely by New Tenant and is not available for public booking.');};
+const unavailableResource=isUnavailable;
+const requireBookable=resource=>{if(!resources.includes(resource))throw Error('Invalid resource');if(unavailableResource(resource))throw Error(hoursIssue(resource));};
+const requireHours=(resource,date,start,end)=>{requireBookable(resource);const issue=hoursIssue(resource,date,start,end);if(issue)throw Error(issue)};
 const slots=(a,b)=>{let out=[];for(let t=a;t<b;t=t.plus({minutes:30}))out.push(t.toFormat('HHmm'));return out};
 const cancellationCc=[{address:"deesmith1908@gmail.com",displayName:"Darshal Smith"},{address:"nphcoperations@gmail.com",displayName:"Bruce Nelson"}];
-const mail=async(to,subject,html,copyCancellation=false)=>{if(!process.env.ACS_CONNECTION_STRING||!process.env.MAIL_FROM||!to?.length){console.warn('Email not configured',subject);return}const client=new EmailClient(process.env.ACS_CONNECTION_STRING);const poller=await client.beginSend({senderAddress:process.env.MAIL_FROM,recipients:{to:to.map(address=>({address})),...(copyCancellation?{cc:cancellationCc.filter(c=>!to.some(a=>String(a).trim().toLowerCase()===c.address))}:{})},content:{subject,html}});await poller.pollUntilDone();};
+const mail=async(to,subject,html,copyCancellation=false,plainText)=>{if(!process.env.ACS_CONNECTION_STRING||!process.env.MAIL_FROM||!to?.length){console.warn('Email not configured',subject);return}const client=new EmailClient(process.env.ACS_CONNECTION_STRING);const poller=await client.beginSend({senderAddress:process.env.MAIL_FROM,recipients:{to:to.map(address=>({address})),...(copyCancellation?{cc:cancellationCc.filter(c=>!to.some(a=>String(a).trim().toLowerCase()===c.address))}:{})},content:{subject,html,...(plainText?{plainText}:{})}});await poller.pollUntilDone();};
 const displayTime=t=>{const m=/^(\d{2}):(\d{2})$/.exec(String(t));if(!m)return String(t||'');const h=Number(m[1]);return `${h%12||12}:${m[2]} ${h>=12?'PM':'AM'}`};
 const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const readReservations=async()=>{const items=[];for await(const r of table().listEntities()){if((r.resource==='Dance Studio'||r.resource==='202 A - Khloverleaf Dance Academy and Multipurpose Room')&&r.partitionKey?.startsWith('1_'))r.resource=resources[2];items.push(r);}return items};
+// Only public Legacy Lounge submissions share this lock. Atomic create prevents two
+// simultaneous requests for the same organization from both passing the monthly check.
+const lockLegacy=async (b,admin)=>{
+ if(admin||!isLegacy(b.resource))return async()=>{};
+ await securityInit();
+ const key=securityKey('legacy-lock',orgKey(b.organization)),owner=randomUUID(),st=securityTable();
+ try{await st.createEntity({partitionKey:'legacy-policy',rowKey:key,owner,createdAt:new Date().toISOString()});}
+ catch(e){if(e.statusCode===409)throw Error('Another Legacy Lounge request for this organization is processing. Please try again shortly or contact an approver.');throw e;}
+ return async()=>{try{const row=await st.getEntity('legacy-policy',key);if(row.owner===owner)await st.deleteEntity('legacy-policy',key,{etag:row.etag});}catch(e){console.error('Legacy policy lock release failed',e);}};
+};
+const legacyCheck=async(b,plan,admin,existing)=>{
+ if(admin||!isLegacy(b.resource))return [];
+ return legacyConflicts(plan,b.organization,existing||await readReservations()).map(({date,start,end,reason})=>({date,start,end,reason}));
+};
+const scheduleIssue=(resource,plan)=>plan.map(item=>({...item,reason:hoursIssue(resource,item.date,item.start,item.end)})).filter(x=>x.reason).map(({date,start,end,reason})=>({date,start,end,reason}));
+const assertPendingPolicy=async(rows,all)=>{
+ for(const r of rows){
+  requireHours(r.resource,r.date,r.start,r.end);
+  validateParticipants(r.resource,r.participants,r.requestedByAdmin===true);
+  if(isLegacy(r.resource)&&!r.legacyAdminExempt){
+   legacyInput(r,false);
+   const conflicts=legacyConflicts([r],r.organization,all,Date.now(),new Set([r.rowKey]));
+   if(conflicts.length)throw Error(conflicts[0].reason);
+  }
+ }
+};
+const dayLabel=d=>DateTime.fromISO(d,{zone:TZ}).toFormat('cccc, MMMM d, yyyy');
+const durationLabel=(start,end)=>{const minutes=t=>Number(t.slice(0,2))*60+Number(t.slice(3,5));const n=minutes(end)-minutes(start);return (Math.floor(n/60)?Math.floor(n/60)+' hr ':'')+(n%60?n%60+' min':'')||'0 min'};
+const scheduleLabel=r=>dayLabel(r.date)+' | '+displayTime(r.start)+'–'+displayTime(r.end)+' ET | '+durationLabel(r.start,r.end).trim();
+const notifyApprovers=async({record:r,plan=[r],rooms=[r.resource],counts={},skipped=[],conflicts=[],pattern='',kind='single'})=>{
+ const kindLabel=kind==='priority'?'NPHC-HC priority multi-room':kind==='series'?'Recurring':'Single reservation';
+ const reference=r.seriesId||r.rowKey;
+ const fields=[['Request type',kindLabel],['Status','Pending approval'],['Reference',reference],['Submitted (Eastern)',DateTime.fromISO(r.createdAt).setZone(TZ).toFormat('cccc, MMM d, yyyy h:mm a')+' ET'],['Requester',r.name],['Organization / chapter',r.organization],['Email',r.email],['Phone',r.phone],['Anticipated participants',r.eventParticipants??r.participants??'Not recorded'],['Activity / purpose',r.description],['Facility / resource',rooms.map(x=>officialName(x)+' — '+(counts[x]??r.participants??'Not recorded')+' anticipated / '+capacityFor(x)+' capacity').join('\n')]];
+ if(pattern)fields.push(['Recurrence pattern',pattern]);
+ if(kind==='series')fields.push(['Requested date range',r.rangeStart+' through '+r.rangeEnd],['Occurrences',String(plan.length)],['Skipped dates',skipped.length?skipped.join(', '):'None']);
+ if(rooms.some(isLegacy))fields.push(['Senior / retiree activity',r.seniorActivity||'Not required — administrator exemption'],['Monthly Legacy Lounge policy',r.legacyAdminExempt?'Administrator exemption':'One occurrence per organization per calendar month; checked at submission.']);
+ if(kind==='priority')fields.push(['Priority conflicts at submission',conflicts.length?conflicts.map(c=>officialName(c.resource)+' | '+c.organization+' | '+scheduleLabel(c)+' | '+c.status).join('\n'):'None. Conflicts will be checked again before approval.']);
+ const base=(process.env.PUBLIC_BASE_URL||'').replace(/\/$/,'');
+ const dashboard=base+'/?admin=1';
+ const rows=fields.map(([k,v])=>{const value=String(v??'Not recorded');let out=escape(value).replace(/\n/g,'<br>');if(k==='Email')out='<a href="mailto:'+escape(value)+'">'+out+'</a>';if(k==='Phone')out='<a href="tel:'+escape(value.replace(/[^+\d]/g,''))+'">'+out+'</a>';return '<tr><th style="text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid #ddd">'+escape(k)+'</th><td style="padding:8px;border-bottom:1px solid #ddd">'+out+'</td></tr>'}).join('');
+ const dates=plan.map(scheduleLabel);
+ const html='<div style="font-family:Arial,sans-serif;max-width:760px"><h2 style="border-bottom:4px solid #d5a923;padding-bottom:8px">New facility request — approval needed</h2><p>A reservation request has been submitted. Please review the details below. You may contact the requester directly using the email or phone number provided.</p><table style="border-collapse:collapse;width:100%">'+rows+'</table><h3>Requested schedule (Eastern time)</h3><ul>'+dates.map(x=>'<li>'+escape(x)+'</li>').join('')+'</ul><p><a href="'+escape(dashboard)+'">Open the secure approver dashboard to approve or decline</a></p><p>Sign in with your authorized approver account. Checking availability is not approval. Priority conflicts must be reviewed again before any cancellation.</p><p>NPHC Howard County Community Center — Scheduling Hub</p></div>';
+ const plain='New facility request — approval needed\n\n'+fields.map(([k,v])=>k+': '+v).join('\n')+'\n\nRequested schedule (Eastern time):\n'+dates.join('\n')+'\n\nReview, approve or decline in the secure approver dashboard: '+dashboard;
+ const recipients=(process.env.APPROVER_EMAILS||'').split(',').map(x=>x.trim()).filter(Boolean);
+ await mail(recipients,'NPHC — '+kindLabel+' request awaiting approval: '+r.organization,html,false,plain);
+};
 const release=async r=>{const st=slotTable();for(const k of JSON.parse(r.slotKeys||'[]')){try{const slot=await st.getEntity(r.partitionKey,k);if(slot.reservationId!==r.rowKey)continue;await st.deleteEntity(r.partitionKey,k,{etag:slot.etag});}catch(e){if(![404,412].includes(e.statusCode))throw e;}}};
 const expire=async r=>{if(r.status!=='pending'||DateTime.fromISO(r.expiresAt).toMillis()>=Date.now())return false;try{await table().updateEntity({...r,status:'expired'},'Replace',{etag:r.etag});}catch(e){if(e.statusCode===412)return false;throw e;}await release(r);return true};
 const cleanup=async r=>{if(['expired','declined','revoked'].includes(r.status))await release(r)};
@@ -121,17 +168,17 @@ const conflictDetails=async (plan)=>{
   return conflicts;
 };
 app.http('seriesAvailability',{methods:['POST'],authLevel:'anonymous',route:'series/availability',handler:async(req)=>{
-  try{await init();const b=await parse(req);validateParticipants(b.resource,b.participants,approver(req));const plan=occurrencePlan(b);const conflicts=await conflictDetails(plan);return response(200,{available:conflicts.length===0,count:plan.length,conflicts});}
+  try{await init();const b=await parse(req);validateParticipants(b.resource,b.participants,approver(req));const admin=approver(req);legacyInput(b,admin);const plan=occurrencePlan(b),restricted=scheduleIssue(b.resource,plan);const blocked=new Set(restricted.map(x=>x.date));const conflicts=[...restricted,...await conflictDetails(plan.filter(x=>!blocked.has(x.date)))];const unavailable=new Set(conflicts.map(x=>x.date));conflicts.push(...await legacyCheck(b,plan.filter(x=>!unavailable.has(x.date)),admin));return response(200,{available:conflicts.length===0,count:plan.length,conflicts});}
   catch(e){return response(400,{error:e.message||'Unable to check series'});}
 }});
 app.http('seriesRequests',{methods:['POST'],authLevel:'anonymous',route:'series/requests',handler:async(req)=>{
-  const inserted=[];
+  const inserted=[];let unlock=async()=>{};
   try{
     await init();const b=await parse(req);
     const name=sanitize(b.name),email=sanitize(b.email),phone=sanitize(b.phone),organization=sanitize(b.organization),description=sanitize(b.description);
     if(!name||!organization||!validOrganization(sanitize(b.organizationChoice),organization)||!description||!/^\S+@\S+\.\S+$/.test(email)||!/^[\d+(). -]{7,25}$/.test(phone))return response(400,{error:'Complete all required fields'});
     if(b.website)return response(200,{message:'Request received'});
-    const participants=validateParticipants(b.resource,b.participants,approver(req));await ensureVerified(b);
+    const admin=approver(req),participants=validateParticipants(b.resource,b.participants,admin),legacy=legacyInput(b,admin);await ensureVerified(b);
     const fullPlan=occurrencePlan(b);
     // The date range is already limited to one calendar year by occurrencePlan().
     // Multiple weekdays within that year must not be treated as separate years.
@@ -141,20 +188,21 @@ app.http('seriesRequests',{methods:['POST'],authLevel:'anonymous',route:'series/
     if([...skipped].some(d=>!fullPlan.some(item=>item.date===d)))throw Error('Skipped date is outside this recurring series');
     const plan=fullPlan.filter(item=>!skipped.has(item.date));
     if(!plan.length)return response(400,{error:'No available dates remain after exclusions.'});
-    const conflicts=await conflictDetails(plan);
+    unlock=await lockLegacy(b,admin);
+    const conflicts=[...scheduleIssue(b.resource,plan),...await legacyCheck(b,plan,admin),...await conflictDetails(plan)];
     if(conflicts.length)return response(409,{error:'Some recurring dates are unavailable.',conflicts});
     const seriesId=randomUUID(),now=DateTime.now().setZone(TZ),expiresAt=now.plus({hours:48}).toISO();
     // Each dated slot batch is atomic. If a later date conflicts, earlier dates are rolled back.
     for(const item of plan){
       const id=randomUUID();
-      const r={partitionKey:item.partitionKey,rowKey:id,seriesId,seriesCount:plan.length,rangeStart:b.rangeStart,rangeEnd:b.rangeEnd,name,email,phone,organization,description,participants,resource:b.resource,date:item.date,start:item.start,end:item.end,status:'pending',createdAt:now.toISO(),expiresAt,slotKeys:JSON.stringify(item.keys)};
+      const r={partitionKey:item.partitionKey,rowKey:id,seriesId,seriesCount:plan.length,rangeStart:b.rangeStart,rangeEnd:b.rangeEnd,name,email,phone,organization,description,participants,...legacy,requestedByAdmin:admin,recurrenceType:b.recurrenceType||'weekly',recurrenceRules:JSON.stringify(b.recurrenceType==='monthly'?[b.monthlyRule]:b.days),skippedDates:JSON.stringify([...skipped]),resource:b.resource,date:item.date,start:item.start,end:item.end,status:'pending',createdAt:now.toISO(),expiresAt,slotKeys:JSON.stringify(item.keys)};
       await slotTable().submitTransaction(item.keys.map(k=>['create',{partitionKey:item.partitionKey,rowKey:k,reservationId:id}]));
       inserted.push(r);
       await table().createEntity(r);
     }
     const schedule=b.recurrenceType==='monthly'?`${b.monthlyRule.ordinal===-1?'Last':['','1st','2nd','3rd','4th'][Number(b.monthlyRule.ordinal)]} ${b.monthlyRule.day} of each month: ${displayTime(b.monthlyRule.start)}–${displayTime(b.monthlyRule.end)}`:b.days.map(x=>`${x.day}: ${displayTime(x.start)}–${displayTime(x.end)}`).join('; ');
-    const approvers=(process.env.APPROVER_EMAILS||'').split(',').map(x=>x.trim()).filter(Boolean);
-    await mail(approvers,'NPHC recurring facility request awaiting approval',`<p>New recurring request from ${escape(name)} (${escape(organization)}).</p><p>${escape(b.resource)}: ${escape(b.rangeStart)} through ${escape(b.rangeEnd)} (${plan.length} occurrences; ${skipped.size} excluded dates)</p><p>${escape(schedule)}</p><p>Anticipated participants: ${participants}</p><p>${escape(description)}</p><p><a href="${escape(process.env.PUBLIC_BASE_URL||'')}/?admin=1">Review approval dashboard</a></p>`).catch(console.error);
+    await unlock();unlock=async()=>{};
+    await notifyApprovers({record:inserted[0],plan,skipped:[...skipped].sort(),pattern:schedule,kind:'series'}).catch(console.error);
     await mail([email],'NPHC recurring reservation request received',`<p>Thank you ${escape(name)}. Your ${plan.length}-date recurring request for ${escape(b.resource)} is pending approval for up to 48 hours.</p><p>Reference: ${seriesId}</p>`).catch(console.error);
     return response(201,{seriesId,count:plan.length,status:'pending',message:`${plan.length} recurring dates held pending approval for up to 48 hours.`});
   }catch(e){
@@ -165,7 +213,7 @@ app.http('seriesRequests',{methods:['POST'],authLevel:'anonymous',route:'series/
     }
     if(e.statusCode===409)return response(409,{error:'One or more recurring dates were just booked. Please check availability again.'});
     console.error(e);return response(400,{error:e.message||'Unable to create recurring reservation'});
-  }
+  }finally{await unlock();}
 }});
 app.http('seriesDecision',{methods:['POST'],authLevel:'anonymous',route:'series/decision',handler:async(req)=>{
   if(!approver(req))return response(403,{error:'Approver access required'});
@@ -179,6 +227,7 @@ app.http('seriesDecision',{methods:['POST'],authLevel:'anonymous',route:'series/
     if(all.some(r=>![expected,...(b.decision==='revoked'?['revoked']:[])].includes(r.status)))return response(409,{error:`Series has incompatible statuses. Use individual occurrence decisions instead.`});
     const targets=all.filter(r=>r.status===expected);
     if(!targets.length)return response(409,{error:'No eligible occurrences remain in this series'});
+    if(b.decision==='approved'){try{await assertPendingPolicy(targets,await readReservations())}catch(e){return response(409,{error:e.message});}}
     const comments=String(b.comments||'').trim().slice(0,1000),now=DateTime.now().setZone(TZ).toISO(),actor=identity(req).userDetails||'Approver';
     // Update with ETags to reject concurrent changes. Partial progress is reported, never hidden.
     let updated=0;
@@ -193,13 +242,22 @@ app.http('seriesDecision',{methods:['POST'],authLevel:'anonymous',route:'series/
 }});
 app.http('resources',{methods:['GET'],authLevel:'anonymous',route:'resources',handler:async()=>response(200,{resources})});
 app.http('calendar',{methods:['GET'],authLevel:'anonymous',route:'calendar',handler:async(req)=>{try{await init();const all=await readReservations();const events=[];for(const r of all){if(!resources.includes(r.resource))continue;if(await expire(r))continue;if(r.status==='approved'||r.status==='hold')events.push(approver(req)?{id:r.rowKey,resource:r.resource,date:r.date,start:r.start,end:r.end,title:'Blocked',organization:r.organization,status:r.status}:{id:r.rowKey,resource:r.resource,date:r.date,start:r.start,end:r.end,title:'Blocked',orgDisplay:orgAbbreviation(r.organization)})}return response(200,{events})}catch(e){return response(500,{error:'Unable to load calendar'})}}});
-app.http('availability',{methods:['GET'],authLevel:'anonymous',route:'availability',handler:async(req)=>{try{await init();const resource=req.query.get('resource'),date=req.query.get('date'),start=req.query.get('start'),end=req.query.get('end');if(!resources.includes(resource))return response(400,{error:'Invalid resource'});if(unavailableResource(resource))return response(200,{available:false,reason:'Room 258 is reserved indefinitely by New Tenant.'});validateParticipants(resource,req.query.get('participants'),approver(req));const {a,b}=dateRange(date,start,end);const p=partition(resource,date);const wanted=slots(a,b);const all=await readReservations();for(const r of all.filter(x=>x.partitionKey===p)){await expire(r);await cleanup(r);}for(const key of wanted){try{await slotTable().getEntity(p,key);return response(200,{available:false})}catch(e){if(e.statusCode!==404)throw e}}return response(200,{available:true})}catch(e){return response(400,{error:e.message})}}});
-app.http('requests',{methods:['POST'],authLevel:'anonymous',route:'requests',handler:async(req)=>{try{await init();const b=await parse(req);if(!b||!resources.includes(b.resource))return response(400,{error:'Invalid resource'});if(unavailableResource(b.resource))return response(403,{error:'Room 258 is reserved indefinitely by New Tenant.'});const name=sanitize(b.name),email=sanitize(b.email),phone=sanitize(b.phone),organization=sanitize(b.organization),description=sanitize(b.description);if(!name||!organization||!validOrganization(sanitize(b.organizationChoice),organization)||!description||!/^\S+@\S+\.\S+$/.test(email)||!/^[\d+(). -]{7,25}$/.test(phone))return response(400,{error:'Complete all required fields'});if(b.website)return response(200,{message:'Request received'});
-    const participants=validateParticipants(b.resource,b.participants,approver(req));await ensureVerified(b);const {a,b:finish}=dateRange(b.date,b.start,b.end);const id=randomUUID(),p=partition(b.resource,b.date),keys=slots(a,finish),now=DateTime.now().setZone(TZ);const entity={partitionKey:p,rowKey:id,name,email,phone,organization,description,participants,resource:b.resource,date:b.date,start:b.start,end:b.end,status:'pending',createdAt:now.toISO(),expiresAt:now.plus({hours:48}).toISO(),slotKeys:JSON.stringify(keys)};
+app.http('availability',{methods:['GET','POST'],authLevel:'anonymous',route:'availability',handler:async(req)=>{try{
+ await init();const b=req.method==='POST'?await parse(req):Object.fromEntries(['resource','date','start','end','participants','organization'].map(k=>[k,req.query.get(k)]));
+ const admin=approver(req),{resource,date,start,end}=b;validateParticipants(resource,b.participants,admin);requireHours(resource,date,start,end);const {a,b:finish}=dateRange(date,start,end);
+ if(isLegacy(resource)&&!admin)legacyInput(b,false);
+ const p=partition(resource,date),wanted=slots(a,finish),all=await readReservations();
+ const policy=await legacyCheck(b,[{date,start,end}],admin,all);if(policy.length)return response(200,{available:false,reason:policy[0].reason});
+ for(const r of all.filter(x=>x.partitionKey===p)){await expire(r);await cleanup(r);}
+ for(const key of wanted){try{await slotTable().getEntity(p,key);return response(200,{available:false,reason:'This time is already held or booked.'})}catch(e){if(e.statusCode!==404)throw e}}
+ return response(200,{available:true});
+ }catch(e){return response(400,{error:e.message})}}});
+app.http('requests',{methods:['POST'],authLevel:'anonymous',route:'requests',handler:async(req)=>{let unlock=async()=>{};try{await init();const b=await parse(req);if(!b||!resources.includes(b.resource))return response(400,{error:'Invalid resource'});const name=sanitize(b.name),email=sanitize(b.email),phone=sanitize(b.phone),organization=sanitize(b.organization),description=sanitize(b.description);if(!name||!organization||!validOrganization(sanitize(b.organizationChoice),organization)||!description||!/^\S+@\S+\.\S+$/.test(email)||!/^[\d+(). -]{7,25}$/.test(phone))return response(400,{error:'Complete all required fields'});if(b.website)return response(200,{message:'Request received'});
+    const admin=approver(req),participants=validateParticipants(b.resource,b.participants,admin),legacy=legacyInput(b,admin);requireHours(b.resource,b.date,b.start,b.end);await ensureVerified(b);const {a,b:finish}=dateRange(b.date,b.start,b.end);const id=randomUUID(),p=partition(b.resource,b.date),keys=slots(a,finish),now=DateTime.now().setZone(TZ);const entity={partitionKey:p,rowKey:id,name,email,phone,organization,description,participants,...legacy,requestedByAdmin:admin,resource:b.resource,date:b.date,start:b.start,end:b.end,status:'pending',createdAt:now.toISO(),expiresAt:now.plus({hours:48}).toISO(),slotKeys:JSON.stringify(keys)};
 // Azure Table transactional batch: all slot inserts share a partition, ensuring no overlapping requests succeed.
-const all=await readReservations();for(const r of all.filter(x=>x.partitionKey===p)){await expire(r);await cleanup(r);}
+unlock=await lockLegacy(b,admin);const all=await readReservations();const policy=await legacyCheck(b,[entity],admin,all);if(policy.length)return response(409,{error:policy[0].reason});for(const r of all.filter(x=>x.partitionKey===p)){await expire(r);await cleanup(r);}
 const actions=keys.map(k=>['create',{partitionKey:p,rowKey:k,reservationId:id}]);await slotTable().submitTransaction(actions);try{await table().createEntity(entity)}catch(e){await release(entity);throw e}
-const approvers=(process.env.APPROVER_EMAILS||'').split(',').map(x=>x.trim()).filter(Boolean);await mail(approvers,'NPHC facility request awaiting approval',`<p>New request from ${escape(name)} (${escape(organization)}).</p><p>${escape(b.resource)} — ${escape(b.date)} ${escape(displayTime(b.start))}–${escape(displayTime(b.end))} ET</p><p>Anticipated participants: ${participants}</p><p>${escape(description)}</p><p>Review: <a href="${escape(process.env.PUBLIC_BASE_URL||'')}/?admin=1">Approval dashboard</a></p>`).catch(console.error);await mail([email],'NPHC reservation request received',`<p>Thank you, ${escape(name)}. Your request for ${escape(b.resource)} on ${escape(b.date)} is pending approval. Your reference number is ${id}.</p>`).catch(console.error);return response(201,{id,status:'pending',message:'Request submitted and held pending approval for up to 48 hours.'})}catch(e){if(e.statusCode===409)return response(409,{error:'That time is already held or booked. Please select another time.'});console.error(e);return response(400,{error:e.message||'Unable to submit request'})}}});
+await unlock();unlock=async()=>{};await notifyApprovers({record:entity}).catch(console.error);await mail([email],'NPHC reservation request received',`<p>Thank you, ${escape(name)}. Your request for ${escape(b.resource)} on ${escape(b.date)} is pending approval. Your reference number is ${id}.</p>`).catch(console.error);return response(201,{id,status:'pending',message:'Request submitted and held pending approval for up to 48 hours.'})}catch(e){if(e.statusCode===409)return response(409,{error:'That time is already held or booked. Please select another time.'});console.error(e);return response(400,{error:e.message||'Unable to submit request'})}finally{await unlock();}}});
 // Fast, approver-only calendar detail lookup: one entity, no full-table scan.
 app.http('approvalDetail',{methods:['GET'],authLevel:'anonymous',route:'approvals/detail',handler:async(req)=>{
   if(!approver(req))return response(403,{error:'Approver access required'});
@@ -212,15 +270,16 @@ app.http('approvalDetail',{methods:['GET'],authLevel:'anonymous',route:'approval
     try{r=await table().getEntity(pk,id)}catch(e){if(e.statusCode===404)return response(404,{error:'Reservation not found'});throw e}
     if(r.resource!==resource||r.date!==date||!['approved','hold'].includes(r.status))return response(404,{error:'Reservation is no longer active'});
     const {slotKeys,...detail}=r;
-    return response(200,{reservation:detail});
+    return response(200,{reservation:{...detail,policyWarnings:policyWarnings(r)}});
   }catch(e){console.error('Approval detail failed',e);return response(500,{error:'Unable to retrieve reservation details'})}
 }});
-app.http('approvals',{methods:['GET'],authLevel:'anonymous',route:'approvals',handler:async(req)=>{if(!approver(req))return response(403,{error:'Approver access required'});try{await init();const all=(await readReservations()).filter(r=>resources.includes(r.resource));for(const r of all){await expire(r);await cleanup(r);}return response(200,{requests:all.sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(({slotKeys,...r})=>r)})}catch(e){return response(500,{error:'Unable to load approvals'})}}});
+app.http('approvals',{methods:['GET'],authLevel:'anonymous',route:'approvals',handler:async(req)=>{if(!approver(req))return response(403,{error:'Approver access required'});try{await init();const all=(await readReservations()).filter(r=>resources.includes(r.resource));for(const r of all){await expire(r);await cleanup(r);}return response(200,{requests:all.sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(({slotKeys,...r})=>({...r,policyWarnings:policyWarnings(r)}))})}catch(e){return response(500,{error:'Unable to load approvals'})}}});
 app.http('decision',{methods:['POST'],authLevel:'anonymous',route:'approvals/decision',handler:async(req)=>{
  if(!approver(req))return response(403,{error:'Approver access required'});
  try{await init();const b=await parse(req);if(!b||!['approved','declined','revoked'].includes(b.decision))return response(400,{error:'Invalid decision'});
  const r=await table().getEntity(b.partitionKey,b.id);if(r.priorityResources&&r.status==='pending')return response(409,{error:'Use the priority decision workflow.'});if(await expire(r))return response(409,{error:'Request has expired'});
  const expected=b.decision==='revoked'?'approved':'pending';if(r.status!==expected)return response(409,{error:`Only ${expected} reservations can be ${b.decision}`});
+ if(b.decision==='approved'){try{await assertPendingPolicy([r],await readReservations())}catch(e){return response(409,{error:e.message});}}
  const comments=String(b.comments||'').trim().slice(0,1000),now=DateTime.now().setZone(TZ).toISO();
  const updated={...r,status:b.decision,decidedAt:now,decidedBy:identity(req).userDetails||'Approver',decisionComments:comments};
  if(b.decision==='revoked'){updated.revokedAt=now;updated.revokedBy=updated.decidedBy;}
@@ -258,14 +317,14 @@ const editPlan=b=>{
 };
 const editFields=(b,r)=>{
  const resource=String(b.resource||''),organization=sanitize(b.organization),description=sanitize(b.description),name=sanitize(b.name),email=normalizedEmail(b.email),phone=sanitize(b.phone);
- if(!resources.includes(resource)||unavailableResource(resource))throw Error('Choose an available room');
+ if(!resources.includes(resource))throw Error('Choose a valid room');
  if(!organization||!description||!name||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||( !phone && r.migrationSource!=='google-calendar'))throw Error('Complete all requester and reservation fields');
- const participants=b.participants===''||b.participants==null?r.participants:validateParticipants(resource,b.participants,true);if(participants!=null)validateParticipants(resource,participants,true);else if(resource!==r.resource)throw Error('Enter anticipated participants when changing rooms.');return {resource,organization,description,name,email,phone,...(participants==null?{}:{participants})};
+ const participants=b.participants===''||b.participants==null?r.participants:participantCount(b.participants);const seniorActivity=String(b.seniorActivity??r.seniorActivity??'').trim();if(seniorActivity.length>2000)throw Error('Senior/retiree activity must be 2,000 characters or fewer.');return {resource,organization,description,name,email,phone,seniorActivity:isLegacy(resource)?seniorActivity:'',...(participants==null?{}:{participants})};
 };
 const slotOwner=async(p,key)=>{try{return await slotTable().getEntity(p,key)}catch(e){if(e.statusCode===404)return null;throw e}};
 const writeAudit=async(old,updated,actor,scope,operation)=>{try{await auditTable().createTable().catch(e=>{if(e.statusCode!==409)throw e});await auditTable().createEntity({partitionKey:'changes',rowKey:randomUUID(),reservationId:old.rowKey,seriesId:old.seriesId||'',actor,scope,operation,changedAt:DateTime.now().setZone(TZ).toISO(),before:JSON.stringify({date:old.date,start:old.start,end:old.end,resource:old.resource,organization:old.organization,name:old.name,email:old.email,phone:old.phone,description:old.description}),after:JSON.stringify({date:updated.date,start:updated.start,end:updated.end,resource:updated.resource,organization:updated.organization,name:updated.name,email:updated.email,phone:updated.phone,description:updated.description})})}catch(e){console.error('Audit write failed',e)}};
 const sendEditEmail=async(old,updated,scope,counts={})=>{
- const lines=['date','start','end','resource','organization','description','name','email','phone','participants'].filter(k=>String(old[k]||'')!==String(updated[k]||'')).map(k=>`<tr><th style="text-align:left;padding:6px">${escape(k)}</th><td style="padding:6px">${escape(old[k]||'—')}</td><td style="padding:6px">${escape(updated[k]||'—')}</td></tr>`).join('');
+ const lines=['date','start','end','resource','organization','description','name','email','phone','participants','seniorActivity'].filter(k=>String(old[k]||'')!==String(updated[k]||'')).map(k=>`<tr><th style="text-align:left;padding:6px">${escape(k)}</th><td style="padding:6px">${escape(old[k]||'—')}</td><td style="padding:6px">${escape(updated[k]||'—')}</td></tr>`).join('');
  const html=`<p>Your NPHC Community Center reservation was updated by an authorized approver.</p><p><b>Applies to:</b> ${escape(scope)}</p><p>Occurrences updated: ${Number(counts.updated||0)}; added: ${Number(counts.added||0)}; removed: ${Number(counts.removed||0)}.</p><table border="1" cellspacing="0" cellpadding="4"><tr><th>Field</th><th>Previous</th><th>Updated</th></tr>${lines||'<tr><td colspan="3">Recurring schedule updated</td></tr>'}</table><p>For questions, contact the community center.</p>`;
  const recipients=[...new Set([normalizedEmail(old.email),normalizedEmail(updated.email)].filter(x=>/^\S+@\S+\.\S+$/.test(x)))];
  if(!process.env.ACS_CONNECTION_STRING||!process.env.MAIL_FROM)throw Error('Email delivery is not configured');
@@ -329,6 +388,7 @@ app.http('editReservation',{methods:['POST'],authLevel:'anonymous',route:'approv
   // This avoids destructive rearrangements and prevents false availability from a planned removal.
   const testTargets=[...matched.map(x=>x.old),...additions.map(()=>({partitionKey:'__new__',rowKey:'__new__'}))];
   const testProposals=[...matched.map(x=>x.proposal),...additions];
+  for(let i=0;i<testProposals.length;i++){const v=testProposals[i],r=testTargets[i],same=v.resource===r.resource&&v.date===r.date&&v.start===r.start&&v.end===r.end;const changedCount=String(v.participants??'')!==String(r.participants??'');if(!same||changedCount){requireHours(v.resource,v.date,v.start,v.end);validateParticipants(v.resource,v.participants,true);}if(isLegacy(v.resource)&&(!same||v.organization!==r.organization))v.legacyAdminExempt=true;}
   const conflicts=await preflightEdits(testTargets,testProposals);
   if(conflicts.length)return response(409,{error:'Requested room or time conflicts with existing reservations',conflicts});
   const changes=[],created=[];
@@ -340,7 +400,7 @@ app.http('editReservation',{methods:['POST'],authLevel:'anonymous',route:'approv
     const p=partition(v.resource,v.date),keys=editKeys(v.date,v.start,v.end),id=randomUUID(),claimed=[];
     try{
      for(const key of keys){await slotTable().createEntity({partitionKey:p,rowKey:key,reservationId:id});claimed.push(key)}
-     const next={...old,...v,partitionKey:p,rowKey:id,slotKeys:JSON.stringify(keys),seriesId:old.seriesId,status:old.status,createdAt:now,updatedAt:now,updatedBy:actor,rangeStart:b.rangeStart,rangeEnd:b.rangeEnd};
+     const next={...old,...v,partitionKey:p,rowKey:id,slotKeys:JSON.stringify(keys),seriesId:old.seriesId,status:old.status,createdAt:now,updatedAt:now,updatedBy:actor,rangeStart:b.rangeStart,rangeEnd:b.rangeEnd,recurrenceType:b.recurrenceType||'weekly',recurrenceRules:JSON.stringify(b.recurrenceType==='monthly'?[b.monthlyRule]:b.days)};
      delete next.etag;delete next.timestamp;delete next.supersededBy;delete next.supersededAt;
      await table().createEntity(next);created.push(next);
      await writeAudit(old,next,actor,b.scope,'series-add');
@@ -348,7 +408,7 @@ app.http('editReservation',{methods:['POST'],authLevel:'anonymous',route:'approv
    }
   }catch(e){for(const r of created){await table().deleteEntity(r.partitionKey,r.rowKey).catch(console.error);await release(r).catch(console.error)}return response(409,{error:'No existing reservations were changed. Could not create a new occurrence: '+e.message})}
   for(const {old:r,proposal:v} of matched){
-   try{changes.push(await applyEdit(r,{...v,...(b.scope==='single'?{}:{rangeStart:b.rangeStart,rangeEnd:b.rangeEnd})},actor,b.scope))}
+   try{changes.push(await applyEdit(r,{...v,...(b.scope==='single'?{}:{rangeStart:b.rangeStart,rangeEnd:b.rangeEnd,recurrenceType:b.recurrenceType||'weekly',recurrenceRules:JSON.stringify(b.recurrenceType==='monthly'?[b.monthlyRule]:b.days)})},actor,b.scope))}
    catch(e){return response(409,{error:`${changes.length} existing occurrence(s) were changed and ${created.length} new ones were added, but the edit stopped: ${e.message}. Review the calendar before retrying.`,updated:changes.length,added:created.length})}
   }
   for(const r of removals){
@@ -362,16 +422,16 @@ app.http('editReservation',{methods:['POST'],authLevel:'anonymous',route:'approv
 }});
 
 // Priority requests are restricted to authenticated approvers acting for NPHC-HC.
-const priorityRooms=b=>{if(!Array.isArray(b.resources)||!b.resources.length||b.resources.length>resources.length)throw Error('Select at least one room.');const rooms=[...new Set(b.resources)];rooms.forEach(requireBookable);return rooms;};
+const priorityRooms=b=>{if(!Array.isArray(b.resources)||!b.resources.length||b.resources.length>resources.length)throw Error('Select at least one room.');const rooms=[...new Set(b.resources)];rooms.forEach(r=>{requireBookable(r);if(isPriorityExcluded(r))throw Error('Room 258 is excluded from priority reservations. Use a regular reservation during its available hours.');});return rooms;};
 const priorityConflicts=async(b,rooms)=>{const all=await readReservations();return all.filter(r=>rooms.includes(r.resource)&&r.date===b.date&&r.start<b.end&&b.start<r.end&&(['approved','hold'].includes(r.status)||(r.status==='pending'&&!r.priorityResources&&DateTime.fromISO(r.expiresAt).toMillis()>Date.now())));};
 const prioritySummary=rows=>rows.map(r=>({id:r.rowKey,partitionKey:r.partitionKey,resource:r.resource,organization:r.organization,date:r.date,start:r.start,end:r.end,status:r.status,etag:r.etag}));
 const priorityFingerprint=rows=>hash(JSON.stringify(prioritySummary(rows).sort((a,b)=>(a.partitionKey+a.id).localeCompare(b.partitionKey+b.id))));
-app.http('priorityCheck',{methods:['POST'],authLevel:'anonymous',route:'approvals/priority/check',handler:async req=>{if(!approver(req))return response(403,{error:'Approver access required'});try{const b=await parse(req),rooms=priorityRooms(b);if(b.roomCounts)priorityCounts(b,rooms);dateRange(b.date,b.start,b.end);const conflicts=await priorityConflicts(b,rooms);return response(200,{conflicts:prioritySummary(conflicts),fingerprint:priorityFingerprint(conflicts)});}catch(e){return response(400,{error:e.message})}}});
-app.http('priorityRequest',{methods:['POST'],authLevel:'anonymous',route:'approvals/priority/request',handler:async req=>{if(!approver(req))return response(403,{error:'Approver access required'});try{await init();const b=await parse(req),rooms=priorityRooms(b),attendance=priorityCounts(b,rooms);dateRange(b.date,b.start,b.end);const name=sanitize(b.name),email=normalizedEmail(b.email),phone=sanitize(b.phone),description=sanitize(b.description);if(b.organization!=='NPHC-HC'||!name||!description||!/^\S+@\S+\.\S+$/.test(email)||!/^[\d+(). -]{7,25}$/.test(phone))throw Error('Complete all required fields.');const now=DateTime.now().setZone(TZ),id=randomUUID();await table().createEntity({partitionKey:partition(rooms[0],b.date),rowKey:id,resource:rooms[0],priorityResources:JSON.stringify(rooms),eventParticipants:attendance.total,priorityRoomCounts:JSON.stringify(attendance.counts),name,email,phone,description,organization:'NPHC-HC',date:b.date,start:b.start,end:b.end,status:'pending',createdAt:now.toISO(),expiresAt:now.plus({hours:48}).toISO(),slotKeys:'[]'});await mail((process.env.APPROVER_EMAILS||'').split(',').map(x=>x.trim()).filter(Boolean),'NPHC-HC priority request awaiting approval',`<p>${escape(description)} — ${escape(b.date)} — ${escape(rooms.join(', '))}</p><p>Anticipated participants: ${attendance.total}</p><p>${escape(rooms.map(r=>r+': '+attendance.counts[r]).join('; '))}</p>`).catch(console.error);return response(201,{id});}catch(e){return response(400,{error:e.message})}}});
-app.http('priorityDecision',{methods:['POST'],authLevel:'anonymous',route:'approvals/priority/decision',handler:async req=>{if(!approver(req))return response(403,{error:'Approver access required'});const changedSlots=[],created=[],cancelled=[];let original,locked=false,committed=false;const t=table(),st=slotTable();try{const b=await parse(req);original=await t.getEntity(b.partitionKey,b.id);if(!original.priorityResources||original.organization!=='NPHC-HC'||original.status!=='pending'||DateTime.fromISO(original.expiresAt).toMillis()<=Date.now())throw Error('Priority request is no longer pending.');const rooms=priorityRooms({resources:JSON.parse(original.priorityResources)}),actor=identity(req).userDetails||'Approver',now=DateTime.now().setZone(TZ).toISO();if(b.decision==='declined'){await t.updateEntity({...original,status:'declined',decidedBy:actor,decidedAt:now},'Replace',{etag:original.etag});return response(200,{status:'declined'});}if(b.decision!=='approved')throw Error('Invalid decision.');const {a,b:end}=dateRange(original.date,original.start,original.end),keys=slots(a,end),conflicts=await priorityConflicts(original,rooms);if(b.fingerprint!==priorityFingerprint(conflicts))throw Error('Conflicts changed. Review the current conflicts and approve again.');/* All conflicting organizations, including NPHC-HC, are eligible for displacement after approval. */if(conflicts.length&&(!process.env.ACS_CONNECTION_STRING||!process.env.MAIL_FROM||conflicts.some(r=>!/^\S+@\S+\.\S+$/.test(r.email||''))))throw Error('Cancellation notification configuration or recipient is missing.');await t.updateEntity({...original,status:'priority_processing'},'Replace',{etag:original.etag});locked=true;
+app.http('priorityCheck',{methods:['POST'],authLevel:'anonymous',route:'approvals/priority/check',handler:async req=>{if(!approver(req))return response(403,{error:'Approver access required'});try{const b=await parse(req),rooms=priorityRooms(b);if(b.roomCounts)priorityCounts(b,rooms);dateRange(b.date,b.start,b.end);rooms.forEach(r=>requireHours(r,b.date,b.start,b.end));const conflicts=await priorityConflicts(b,rooms);return response(200,{conflicts:prioritySummary(conflicts),fingerprint:priorityFingerprint(conflicts)});}catch(e){return response(400,{error:e.message})}}});
+app.http('priorityRequest',{methods:['POST'],authLevel:'anonymous',route:'approvals/priority/request',handler:async req=>{if(!approver(req))return response(403,{error:'Approver access required'});try{await init();const b=await parse(req),rooms=priorityRooms(b),attendance=priorityCounts(b,rooms);dateRange(b.date,b.start,b.end);rooms.forEach(r=>requireHours(r,b.date,b.start,b.end));const name=sanitize(b.name),email=normalizedEmail(b.email),phone=sanitize(b.phone),description=sanitize(b.description);if(b.organization!=='NPHC-HC'||!name||!description||!/^\S+@\S+\.\S+$/.test(email)||!/^[\d+(). -]{7,25}$/.test(phone))throw Error('Complete all required fields.');const now=DateTime.now().setZone(TZ),id=randomUUID();const record={...legacyInput(b,true,rooms.find(isLegacy)),requestedByAdmin:true,partitionKey:partition(rooms[0],b.date),rowKey:id,resource:rooms[0],priorityResources:JSON.stringify(rooms),eventParticipants:attendance.total,priorityRoomCounts:JSON.stringify(attendance.counts),name,email,phone,description,organization:'NPHC-HC',date:b.date,start:b.start,end:b.end,status:'pending',createdAt:now.toISO(),expiresAt:now.plus({hours:48}).toISO(),slotKeys:'[]'};const conflicts=await priorityConflicts(b,rooms);await table().createEntity(record);await notifyApprovers({record,rooms,counts:attendance.counts,conflicts,kind:'priority'}).catch(console.error);return response(201,{id});}catch(e){return response(400,{error:e.message})}}});
+app.http('priorityDecision',{methods:['POST'],authLevel:'anonymous',route:'approvals/priority/decision',handler:async req=>{if(!approver(req))return response(403,{error:'Approver access required'});const changedSlots=[],created=[],cancelled=[];let original,locked=false,committed=false;const t=table(),st=slotTable();try{const b=await parse(req);original=await t.getEntity(b.partitionKey,b.id);if(!original.priorityResources||original.organization!=='NPHC-HC'||original.status!=='pending'||DateTime.fromISO(original.expiresAt).toMillis()<=Date.now())throw Error('Priority request is no longer pending.');const actor=identity(req).userDetails||'Approver',now=DateTime.now().setZone(TZ).toISO();if(b.decision==='declined'){await t.updateEntity({...original,status:'declined',decidedBy:actor,decidedAt:now},'Replace',{etag:original.etag});return response(200,{status:'declined'});}if(b.decision!=='approved')throw Error('Invalid decision.');const rooms=priorityRooms({resources:JSON.parse(original.priorityResources)});rooms.forEach(r=>requireHours(r,original.date,original.start,original.end));priorityCounts({participants:original.eventParticipants,roomCounts:JSON.parse(original.priorityRoomCounts||'{}')},rooms);const {a,b:end}=dateRange(original.date,original.start,original.end),keys=slots(a,end),conflicts=await priorityConflicts(original,rooms);if(b.fingerprint!==priorityFingerprint(conflicts))throw Error('Conflicts changed. Review the current conflicts and approve again.');/* All conflicting organizations, including NPHC-HC, are eligible for displacement after approval. */if(conflicts.length&&(!process.env.ACS_CONNECTION_STRING||!process.env.MAIL_FROM||conflicts.some(r=>!/^\S+@\S+\.\S+$/.test(r.email||''))))throw Error('Cancellation notification configuration or recipient is missing.');await t.updateEntity({...original,status:'priority_processing'},'Replace',{etag:original.etag});locked=true;
 const targets=rooms.map(resource=>({resource,partitionKey:partition(resource,original.date),rowKey:randomUUID()}));const owners=new Map(conflicts.map(r=>[r.partitionKey+'|'+r.rowKey,r]));
 for(const target of targets){for(const key of keys){const old=await slotOwner(target.partitionKey,key);const next={partitionKey:target.partitionKey,rowKey:key,reservationId:target.rowKey};if(old){if(!owners.has(target.partitionKey+'|'+old.reservationId))throw Error('Unexpected slot owner; no override allowed.');await st.updateEntity(next,'Replace',{etag:old.etag});}else await st.createEntity(next);changedSlots.push({next,old});}}
-for(const target of targets){const {priorityResources,priorityRoomCounts,etag,timestamp,...base}=original;const row={...base,...target,...(priorityRoomCounts?{participants:validateParticipants(target.resource,JSON.parse(priorityRoomCounts)[target.resource],true)}:{}),status:'approved',priorityGroupId:original.rowKey,slotKeys:JSON.stringify(keys),decidedBy:actor,decidedAt:now,decisionComments:sanitize(b.comments)};await t.createEntity(row);created.push(row);}
+for(const target of targets){const {priorityResources,priorityRoomCounts,etag,timestamp,...base}=original;const row={...base,...target,seniorActivity:isLegacy(target.resource)?(base.seniorActivity||''):'',legacyAdminExempt:isLegacy(target.resource),...(priorityRoomCounts?{participants:validateParticipants(target.resource,JSON.parse(priorityRoomCounts)[target.resource],true)}:{}),status:'approved',priorityGroupId:original.rowKey,slotKeys:JSON.stringify(keys),decidedBy:actor,decidedAt:now,decisionComments:sanitize(b.comments)};await t.createEntity(row);created.push(row);}
 for(const r of conflicts){await t.updateEntity({...r,status:'revoked',revokedAt:now,revokedBy:actor,decidedAt:now,decidedBy:actor,decisionComments:'Cancelled for NPHC-HC priority request '+original.rowKey,priorityCancellationId:original.rowKey,cancellationNotification:'pending'},'Replace',{etag:r.etag});cancelled.push(r);}
 const current=await t.getEntity(original.partitionKey,original.rowKey);await t.updateEntity({...current,status:'priority_completed',decidedAt:now,decidedBy:actor},'Replace',{etag:current.etag});committed=true;
 let warnings=[];for(const r of cancelled){try{await release(r);await mail([r.email],'NPHC Community Center – Reservation Cancellation Notice',`<p>Dear ${escape(r.name)}, your reservation for ${escape(r.resource)} on ${escape(r.date)}, ${escape(displayTime(r.start))}–${escape(displayTime(r.end))} ET, has been cancelled due to an approved NPHC-HC priority event. We apologize for the inconvenience. For rescheduling contact Bruce Nelson at <a href="mailto:nphcoperations@gmail.com">nphcoperations@gmail.com</a>.</p>`,true);await t.updateEntity({partitionKey:r.partitionKey,rowKey:r.rowKey,cancellationNotification:'sent'},'Merge');}catch(e){warnings.push(r.rowKey);console.error('Priority notification or release failed',e);await t.updateEntity({partitionKey:r.partitionKey,rowKey:r.rowKey,cancellationNotification:'failed'},'Merge').catch(console.error);}}
